@@ -1,300 +1,168 @@
-# INE Product Price Tracker (Web Scraping & Monitoring Platform)
+# Historia
 
-A full-stack, production-grade price and stock tracking application built for the **INE Software Engineer Intern Assignment**.
+Full-stack, Dockerized e-commerce price and inventory monitoring platform. Historia runs a containerized Node.js and Playwright scraping backend alongside a React dashboard, indexing multi-page product catalogs into PostgreSQL for sub-50ms search, executing unattended 2-hour variant price checks, and maintaining a complete per-attempt scrape audit trail with interactive trend charts and CSV export.
 
-This platform enables users to search for products from INE's hosted mock store, select specific product options/variants (e.g. storage sizes, kit variants), and automatically monitor prices and stock levels over time via an unattended, fault-tolerant scraping engine running on a 2-hour schedule.
+## Key Engineering Highlights
 
----
-
-## 📌 Table of Contents
-1. [Key Architecture & Solutions](#-key-architecture--solutions)
-   - [Handling 48 Pages & 960 Products](#1-handling-48-pages--960-products)
-   - [High-Speed Search (< 100ms)](#2-high-speed-search--100ms)
-   - [Product Jumbling & Shuffling Resistance](#3-product-jumbling--shuffling-resistance)
-   - [Dynamic Mock Price Button Interaction](#4-dynamic-mock-price-button-interaction)
-   - [Fault Tolerance & Store Outage Resilience](#5-fault-tolerance--store-outage-resilience)
-   - [2-Hour Unattended Scheduling (Render Sleep-Safe)](#6-2-hour-unattended-scheduling-render-sleep-safe)
-2. [Tech Stack](#-tech-stack)
-3. [System Architecture](#-system-architecture)
-4. [Database Schema & Row Level Security (RLS)](#-database-schema--row-level-security-rls)
-5. [API Reference](#-api-reference)
-6. [Local Setup Guide](#-local-setup-guide)
-7. [Deployment Guide](#-deployment-guide)
-8. [CSV Export Specification](#-csv-export-specification)
-9. [CLI Scripts & Headed Mode Recording](#-cli-scripts--headed-mode-recording)
-
----
-
-## 💡 Key Architecture & Solutions
-
-The INE mock storefront (`https://demo.inelabteamdev.com`) presents deliberate real-world web scraping hurdles. Here is how each core challenge is solved:
-
-### 1. Handling 48 Pages & 960 Products
-* **Challenge:** The storefront spreads ~960 products across 48 paginated pages (`/?page=1` through `/?page=48`), with 20 items per page.
-* **Solution:** We implemented a high-performance **Hybrid Catalog Sync** (`httpCatalogScraper.js`):
-  - Fetches pages concurrently in bounded batches using lightweight HTTP requests and Cheerio HTML parsing.
-  - Syncs the entire 48-page catalog in **~30 seconds** (compared to 5+ minutes with full headless browser navigation).
-  - Automatically falls back to Playwright if JavaScript rendering is strictly required.
-
-### 2. High-Speed Search (< 100ms)
-* **Challenge:** Live browser scraping for user searches resulted in 1-2 minute response times or browser timeout crashes.
-* **Solution:** 
-  - Products are pre-synced and cached into PostgreSQL (`products` table).
-  - We enabled the PostgreSQL `pg_trgm` extension and created a **GIN Trigram Index** (`gin (name gin_trgm_ops)`).
-  - Search queries execute via indexed ILIKE matching (`/api/products/search?q=phone`), returning instant results in **< 50ms**.
-  - A background warmup process ensures the catalog stays fresh without blocking user requests.
-
-### 3. Product Jumbling & Shuffling Resistance
-* **Challenge:** On each page refresh, the mock store randomizes product order across cards and pages.
-* **Solution:**
-  - The app never relies on DOM position or page order.
-  - Every product is keyed by its canonical store identifier (`store_product_id` parsed from SKU or URL, e.g. `/item/2104`).
-  - Catalog updates use PostgreSQL upserts (`ON CONFLICT (store_product_id) DO UPDATE`), making catalog jumbling completely harmless.
-
-### 4. Dynamic Mock Price Button Interaction
-* **Challenge:** On the product detail page, price data loads dynamically upon clicking the `"Check today's price"` button, which updates asynchronously to `"Check again"` and presents a randomized price.
-* **Solution:**
-  - Automated with Playwright (`productPageScraper.js`):
-    1. Navigates to the product page and selects the user's targeted option/variant.
-    2. Locates and clicks the dynamic action button (`button:has-text("Check today's price")` or `button:has-text("Check again")`).
-    3. Waits for DOM mutation and network idle states to settle.
-    4. Parses and sanitizes the updated price number and stock availability string.
-
-### 5. Fault Tolerance & Store Outage Resilience
-* **Challenge:** The mock store experiences slow responses, intermittent 5xx errors, delayed element hydration, and complete DNS downtime (such as `NXDOMAIN` outages).
-* **Solution:**
-  - **Structured Exponential Backoff:** Retries transient failures with randomized jitter (`SCRAPER_BACKOFF_BASE_MS` to `SCRAPER_BACKOFF_MAX_MS`).
-  - **Per-Item Distributed Locking:** Uses an atomic database lease lock (`is_locked`, `locked_at`) with TTL expiration to prevent overlapping cron runs or duplicate manual scrapes.
-  - **Honest Scrape Audit Logging:** Every single scrape attempt is logged in `scrape_attempts` with its exact outcome (`success`, `retried`, `failed`), HTTP status code, duration, and error message.
-  - **DNS / Network Outage Isolation:** If the store's domain cannot be reached, the server logs the error cleanly, records the failed attempt in the database, and continues serving the frontend and historical charts without crashing.
-
-### 6. 2-Hour Unattended Scheduling (Render Sleep-Safe)
-* **Challenge:** Free-tier cloud backend instances (e.g. Render) spin down during periods of inactivity, causing in-memory `setInterval` or `node-cron` timers to freeze.
-* **Solution:**
-  - The backend exposes a secured batch trigger endpoint: `POST /api/scrape/run`, protected by a shared header secret (`x-cron-secret`).
-  - An external cron service ([cron-job.org](https://cron-job.org)) calls this endpoint **every 2 hours**.
-  - The request automatically wakes up the sleeping Render instance.
-  - The endpoint responds immediately with `202 Accepted` to satisfy HTTP client timeouts and runs the scrape pipeline asynchronously in the background.
-
----
-
-## 🛠 Tech Stack
-
-| Layer | Technology | Purpose |
+| Challenge | Solution | Result |
 |---|---|---|
-| **Frontend** | React 18, Vite | High-performance dashboard SPA |
-| **Styling & Icons** | Vanilla CSS / CSS Modules, Lucide React | Clean, responsive UI with smooth interactions |
-| **Data Visualization**| Recharts | Interactive price trend and stock history charts |
-| **Backend API** | Node.js, Express | RESTful API server with structured logging & validation |
-| **Scraping Engine** | Playwright (Chromium) | Dynamic JavaScript interaction & variant extraction |
-| **Fast Ingestion** | Cheerio, Axios | Ultra-fast HTTP catalog synchronization |
-| **Database** | Supabase (PostgreSQL 15) | Relational storage with `pg_trgm`, `pgcrypto`, and RLS |
-| **Scheduling** | cron-job.org | Unattended 2-hour cron trigger |
-| **Hosting** | Vercel (Frontend), Render (Backend) | Production cloud deployment |
+| **Reproducible browser runtime** | Dockerized Node.js backend packaging Playwright Chromium and OS-level shared libraries | Eliminates host dependency drift across local machines and cloud runtimes |
+| **Multi-page catalog ingestion** | Concurrent bounded HTTP fetching (`Axios` + `Cheerio`) with automatic Playwright fallback for JS-rendered pages | Syncs 48 pages (~960 products) in **~30s** vs. 5+ min with headless browser crawling |
+| **Search latency** | Pre-synced PostgreSQL `products` table with `pg_trgm` extension and GIN trigram index (`idx_products_name_trgm`) | Indexed `ILIKE` search returns in **< 50ms** without blocking live scrapes |
+| **Randomized store pagination** | Canonical `store_product_id` extraction paired with `ON CONFLICT (store_product_id) DO UPDATE` upserts | Fully resilient to dynamic page shuffling and DOM reordering |
+| **Async client-side pricing** | Playwright automation (`productPageScraper.js`) selecting variants, triggering dynamic price actions, and waiting on DOM/network settlement | Reliable price and stock extraction on JS-hydrated product pages |
+| **Intermittent 5xx & DNS outages** | Exponential backoff with jitter, atomic DB lease locks (`is_locked`, `locked_at` with TTL), and per-attempt logging | Zero overlapping cron runs; dashboard and historical charts stay online during upstream outages |
+| **Sleep-safe scheduling** | External cron calling `POST /api/scrape/run` (authenticated via `x-cron-secret`) with immediate `202 Accepted` async execution | Reliable 2-hour unattended runs on cold-starting cloud instances |
 
----
+## Tech Stack
 
-## 🏗 System Architecture
+| Layer | Technologies |
+|---|---|
+| **Containerization** | Docker (Node.js + Playwright Chromium runtime) |
+| **Frontend** | React 18, Vite, CSS Modules, Lucide React, Recharts |
+| **Backend API** | Node.js, Express |
+| **Ingestion & Scraping** | Playwright (Chromium), Axios, Cheerio |
+| **Database** | PostgreSQL 15 (Supabase) with `pg_trgm`, `pgcrypto`, Row Level Security (RLS) |
+| **Scheduling & Ops** | External Webhook Cron (`cron-job.org`), REST API |
+
+## System Architecture
 
 ```mermaid
 flowchart TD
-    User([User Browser]) -->|HTTPS| Frontend[React + Vite Frontend (Vercel)]
-    Cron[External Cron: cron-job.org\nEvery 2 Hours] -->|POST /api/scrape/run\nx-cron-secret| Backend
+    User([User Browser]) -->|HTTPS| Frontend[React + Vite SPA]
+    Cron[External Cron\nEvery 2 Hours] -->|POST /api/scrape/run\nx-cron-secret| Backend
 
-    Frontend -->|REST API Requests| Backend[Express.js Backend (Render)]
+    Frontend -->|REST API| Backend
 
-    subgraph Backend Engine
-        API[Express Route Handlers]
-        CatalogService[Catalog Sync Service]
-        Scraper[Playwright Scraper Engine]
+    subgraph Docker Container
+        Backend[Express.js API Server]
+        CatalogService[Hybrid Catalog Sync]
+        Scraper[Playwright Chromium Engine]
         Logger[Structured Logger & Error Classifier]
+        Backend --- CatalogService & Scraper & Logger
     end
 
-    Backend --> Supabase[(Supabase PostgreSQL)]
-    Scraper -->|Scrapes Price & Options| MockStore[INE Mock Store\ndemo.inelabteamdev.com]
-    CatalogService -->|Fast 48-Page Ingestion| MockStore
+    Backend --> DB[(PostgreSQL / Supabase)]
+    Scraper -->|Dynamic Variant & Price Scrape| Store[Target Storefront]
+    CatalogService -->|Concurrent 48-Page Sync| Store
 
     subgraph Database Tables
-        T1[(products\nTrigram GIN Index)]
-        T2[(tracked_items\nLease Locking)]
-        T3[(scrape_runs\nBatch Records)]
+        T1[(products\nGIN Trigram Index)]
+        T2[(tracked_items\nTTL Lease Locking)]
+        T3[(scrape_runs\nBatch Metadata)]
         T4[(scrape_attempts\nAudit Log & History)]
     end
 
-    Supabase --- T1 & T2 & T3 & T4
+    DB --- T1 & T2 & T3 & T4
 ```
 
----
+## Database Schema & Security
 
-## 🗄 Database Schema & Row Level Security (RLS)
+Schema definitions live in [`backend/src/db/schema.sql`](backend/src/db/schema.sql).
 
-All database tables are initialized via [`backend/src/db/schema.sql`](file:///d:/Param/param_programs/ine_assignment/backend/src/db/schema.sql).
+* **`products`**: Normalized catalog entries (`id`, `store_product_id`, `name`, `product_url`, `metadata_json`, timestamps) indexed with `idx_products_name_trgm` for fast fuzzy and substring matching.
+* **`tracked_items`**: Monitored product and variant combinations (`product_id`, `selected_option_label`, `selected_option_key`, `is_active`, `scrape_interval_minutes`, `is_locked`, `locked_at`) with atomic lease locking to prevent duplicate concurrent scrapes.
+* **`scrape_runs`**: Batch execution records (`triggered_at`, `finished_at`, `run_status`, `total_items`, `successful_items`, `failed_items`).
+* **`scrape_attempts`**: Granular per-attempt audit trail (`tracked_item_id`, `scrape_run_id`, `attempt_number`, `outcome` [`success` | `retried` | `failed`], `price`, `stock_status`, `error_message`, `duration_ms`).
+* **Row Level Security (RLS):** Enabled across all tables to block unauthorized client access via public keys; the backend authenticates server-side using `SUPABASE_SERVICE_ROLE_KEY`.
 
-### Tables Overview
-1. **`products`**: Stores normalized products discovered across all 48 store pages.
-   - `id` (UUID), `store_product_id` (Unique Text), `name`, `product_url`, `metadata_json`, `created_at`, `updated_at`.
-   - **GIN Trigram Index:** `idx_products_name_trgm` provides instant fuzzy and substring search.
-2. **`tracked_items`**: User-selected items and variant combinations being monitored.
-   - `id` (UUID), `product_id` (FK), `selected_option_label`, `selected_option_key`, `is_active`, `scrape_interval_minutes` (default 120), `is_locked`, `locked_at`.
-3. **`scrape_runs`**: Records each scheduled or manual batch execution.
-   - `id` (UUID), `triggered_at`, `finished_at`, `run_status`, `total_items`, `successful_items`, `failed_items`.
-4. **`scrape_attempts`**: Granular per-attempt audit log.
-   - `id` (UUID), `tracked_item_id` (FK), `scrape_run_id` (FK), `attempt_number`, `outcome` (`success` | `retried` | `failed`), `price`, `stock_status`, `error_message`, `duration_ms`, `created_at`.
+## API Reference
 
-### Row Level Security (RLS)
-- **Enabled on all tables:** Ensures that public clients using the Supabase `anon` key cannot read or tamper with internal tracker tables.
-- **Backend Access:** The backend connects using the elevated `SUPABASE_SERVICE_ROLE_KEY`, which automatically bypasses RLS safely on the server side.
-
----
-
-## 🔌 API Reference
-
-### Health & System
-| Method | Path | Description |
+### System & Catalog
+| Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/health` | Service health check, database connectivity, and catalog status |
+| `GET` | `/api/health` | Service health, DB connectivity, and catalog status |
+| `GET` | `/api/products/search?q=:query` | Indexed trigram search across cached catalog (`< 100ms`) |
+| `GET` | `/api/products/options?url=:itemUrl` | Extracts available product variants/options |
+| `POST` | `/api/products/sync-catalog` | Triggers background catalog sync across all pages |
 
-### Catalog & Search
-| Method | Path | Description |
+### Tracking, History & Export
+| Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/products/search?q=:query` | Fast (<100ms) database trigram search on product names |
-| `GET` | `/api/products/options?url=:itemUrl` | Extracts available options/variants for a product |
-| `POST` | `/api/products/sync-catalog` | Manually triggers background sync for all 48 pages |
+| `GET` | `/api/tracked-items` | Lists monitored items with latest price, stock, and run status |
+| `POST` | `/api/tracked-items` | Registers a product + variant for monitoring |
+| `PATCH` | `/api/tracked-items/:id` | Updates active status or scrape interval |
+| `DELETE` | `/api/tracked-items/:id` | Removes an item from tracking |
+| `POST` | `/api/tracked-items/:id/scrape-now` | Runs an immediate on-demand scrape |
+| `GET` | `/api/tracked-items/:id/history` | Returns successful price/stock time-series data |
+| `GET` | `/api/tracked-items/:id/logs` | Returns full attempt audit log (`success`, `retried`, `failed`) |
+| `GET` | `/api/export/csv` | Exports full scrape history in RFC-4180 CSV format |
+| `POST` | `/api/scrape/run` | Executes scheduled batch scrape (requires `x-cron-secret` header) |
 
-### Tracked Items & Monitoring
-| Method | Path | Description |
-|---|---|---|
-| `GET` | `/api/tracked-items` | Lists all tracked items with latest price, stock, and status |
-| `POST` | `/api/tracked-items` | Adds a new product + variant to track |
-| `PATCH` | `/api/tracked-items/:id` | Updates item tracking state (`isActive`, `intervalMinutes`) |
-| `DELETE` | `/api/tracked-items/:id` | Stops tracking an item |
-| `POST` | `/api/tracked-items/:id/scrape-now` | Triggers an immediate scrape for a specific tracked item |
-| `GET` | `/api/tracked-items/:id/history` | Fetches successful price and stock history for charts |
-| `GET` | `/api/tracked-items/:id/logs` | Fetches full attempt audit log (`success`, `retried`, `failed`) |
+## Docker Setup
 
-### Export & Scheduling
-| Method | Path | Description |
-|---|---|---|
-| `GET` | `/api/export/csv` | Downloads complete scrape history as an RFC-4180 CSV file |
-| `POST` | `/api/scrape/run` | Triggers a full scheduled batch scrape (requires `x-cron-secret` header) |
+The backend is containerized so Node.js, Playwright, Chromium, and all required system libraries run identically across local development and cloud deployments without baking secrets into the image.
 
----
+```bash
+# 1. Create the runtime environment file
+cp backend/.env.example backend/.env
 
-## 💻 Local Setup Guide
+# 2. Build the backend image
+docker build -t historia-backend ./backend
+
+# 3. Run the container with runtime environment variables
+docker run --rm -p 8080:8080 --env-file backend/.env historia-backend
+```
+
+Verify the container is healthy:
+```bash
+curl http://localhost:8080/api/health
+```
+
+## Local Setup (Without Docker)
 
 ### Prerequisites
-- **Node.js** >= 18.0.0
-- **npm** >= 9.0.0
-- A free **Supabase** account ([supabase.com](https://supabase.com))
+* Node.js `>= 18.0.0`, npm `>= 9.0.0`
+* PostgreSQL 15 instance (or Supabase project)
 
-### Step 1: Database Setup
-1. Create a new project in the Supabase dashboard.
-2. Navigate to the **SQL Editor**.
-3. Paste and run the entire contents of [`backend/src/db/schema.sql`](file:///d:/Param/param_programs/ine_assignment/backend/src/db/schema.sql).
-4. When Supabase prompts about Row Level Security (RLS), **Enable RLS**.
-5. Go to **Project Settings → API** and copy:
-   - **Project URL**
-   - **`service_role` Secret Key** (used by backend server)
+### 1. Database Initialization
+Run [`backend/src/db/schema.sql`](backend/src/db/schema.sql) in your PostgreSQL/Supabase SQL editor and ensure Row Level Security (RLS) is enabled.
 
-### Step 2: Backend Setup
+### 2. Backend
 ```bash
 cd backend
-
-# Create environment configuration
 cp .env.example .env
 ```
 
-Edit `backend/.env` with your values:
+Configure `backend/.env`:
 ```env
 PORT=8080
 CORS_ORIGINS=http://localhost:5173
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=your-service-role-key-here
-STORE_BASE_URL=https://demo.inelabteamdev.com
-CRON_SECRET=your-chosen-secret-token
+SUPABASE_URL=[https://your-project.supabase.co](https://your-project.supabase.co)
+SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
+STORE_BASE_URL=[https://your-target-storefront.example.com](https://your-target-storefront.example.com)
+CRON_SECRET=your-secret-token
 SCRAPER_HEADLESS=true
 ```
 
-Install dependencies and Playwright browser binaries:
+Install dependencies, Chromium binaries, and start the server:
 ```bash
 npm install
 npx playwright install --with-deps chromium
-```
-
-Start the backend:
-```bash
 npm run dev
 ```
-The backend will boot on `http://localhost:8080`.
 
-### Step 3: Frontend Setup
-In a new terminal:
+### 3. Frontend
 ```bash
 cd frontend
-
-# Create environment configuration
 cp .env.example .env
 ```
 
-Ensure `frontend/.env` points to your backend:
-```env
-VITE_API_BASE_URL=http://localhost:8080
-```
-
-Install dependencies and start the Vite dev server:
+Set `VITE_API_BASE_URL=http://localhost:8080` in `frontend/.env`, then start Vite:
 ```bash
 npm install
 npm run dev
 ```
-Open **`http://localhost:5173`** in your browser.
 
----
+## Scheduled Execution & Deployment
 
-## ☁ Deployment Guide
+* **Backend (Docker):** Deploy the backend container image on any Docker-compatible host (such as Render) with the required environment variables injected at runtime.
+* **Frontend:** Deploy `frontend/` as a static Vite build with `VITE_API_BASE_URL` pointing to the backend URL.
+* **Unattended Cron:** Configure a 2-hour schedule (`0 */2 * * *`) to send `POST <BACKEND_URL>/api/scrape/run` with header `x-cron-secret: <CRON_SECRET>` and a 60s timeout. The endpoint immediately returns `202 Accepted` and processes the batch asynchronously.
 
-### 1. Backend on Render
-1. Create a new **Web Service** on [Render](https://render.com) connected to your GitHub repository.
-2. Configure settings:
-   - **Root Directory:** `backend`
-   - **Environment:** `Node`
-   - **Build Command:** `npm install && npx playwright install --with-deps chromium`
-   - **Start Command:** `npm start`
-3. Add Environment Variables in the Render dashboard:
-   - `SUPABASE_URL`
-   - `SUPABASE_SERVICE_ROLE_KEY`
-   - `CRON_SECRET`
-   - `CORS_ORIGINS` (set to your Vercel frontend URL, e.g. `https://your-app.vercel.app`)
-   - `STORE_BASE_URL` (`https://demo.inelabteamdev.com`)
-   - `SCRAPER_HEADLESS` (`true`)
+## CSV Export Format
 
-### 2. Frontend on Vercel
-1. Import your GitHub repository into [Vercel](https://vercel.com).
-2. Configure settings:
-   - **Root Directory:** `frontend`
-   - **Framework Preset:** `Vite`
-3. Add Environment Variable:
-   - `VITE_API_BASE_URL`: Your Render backend URL (e.g. `https://your-backend.onrender.com`)
-4. Click **Deploy**.
-
-### 3. Unattended 2-Hour Scheduling via cron-job.org
-To satisfy the requirement that the scraper runs unattended every 2 hours without relying on sleeping backend processes:
-1. Create a free account at [cron-job.org](https://cron-job.org).
-2. Click **Create Cronjob**.
-3. Fill in the job details:
-   - **Title:** `INE Price Tracker 2-Hour Run`
-   - **URL:** `https://your-backend.onrender.com/api/scrape/run`
-   - **Request Method:** `POST`
-   - **Schedule:** Every 2 hours (`0 */2 * * *`)
-4. Under **Advanced Settings → Headers**, add:
-   - `x-cron-secret: <YOUR_CRON_SECRET>`
-5. Under **Request Timeout**, set **60 seconds** (giving Render instances time to wake from cold sleep).
-6. Save and click **Execute Now** to verify you receive a `202 Accepted` response.
-
----
-
-## 📊 CSV Export Specification
-
-Clicking the **Export CSV** button in the dashboard (or calling `GET /api/export/csv`) downloads the complete scrape history formatted according to the assignment requirements:
+`GET /api/export/csv` exports one row per scrape attempt with UTC ISO-8601 timestamps, leaving `price` and `stock` empty on failed attempts for transparent auditability:
 
 ```csv
 store_product_id,product_name,selected_option,scraped_at,price,stock,outcome
@@ -303,35 +171,14 @@ store_product_id,product_name,selected_option,scraped_at,price,stock,outcome
 1042,"Smart Fitness Tracker","Standard Kit",2026-09-28T12:00:00.000Z,,,failed
 ```
 
-- **One row per attempt:** Includes all outcomes (`success`, `retried`, `failed`).
-- **Failed rows:** Transparently leave `price` and `stock` blank while preserving timestamp and product context.
-- **Timestamps:** Standard ISO-8601 in UTC format.
+## CLI Utilities
 
----
-
-## 🎬 CLI Scripts & Headed Mode Recording
-
-The backend includes purpose-built CLI scripts:
-
-### 1. Manual Full Catalog Sync
-Syncs all 48 catalog pages into Supabase:
 ```bash
-npm run catalog:sync
+npm run catalog:sync    # Full multi-page catalog sync into PostgreSQL
+npm run scrape:once     # Execute one scheduled-style scrape cycle
+npm run scrape:headed   # Run Playwright in visible browser mode for local debugging
 ```
 
-### 2. Manual Scrape Cycle
-Executes a single scheduled-style scrape across all due tracked items:
-```bash
-npm run scrape:once
-```
+## License
 
-### 3. Headed Browser Mode (For Video Recording)
-Launches a visible Chromium window demonstrating the scraper interacting with the mock storefront, selecting variants, clicking the dynamic price button, and extracting values:
-```bash
-npm run scrape:headed
-```
-
----
-
-## 🛡 License
-MIT License. Built for the INE Software Engineering Intern Assessment.
+MIT License
